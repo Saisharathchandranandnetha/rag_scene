@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 # Helpers
 from ai_modules.scene_director import analyze_scene, extract_json_loose, clamp_intensity, clamp_confidence, normalize_hex, safe_get
 from ai_modules.scene_risk_analyzer import analyze_scene_risk
+import ai_modules.narrative_memory as narrative_memory
 
 # =========================
 # Page config + CSS
@@ -425,6 +426,43 @@ def sidebar_controls() -> Dict[str, Any]:
     if force_port_tip:
         st.sidebar.info("If Windows errors happen, run with a different port: `--server.port 8503`")
 
+    st.sidebar.markdown("### 🧠 Narrative Memory")
+    st.sidebar.caption("Upload full script to give the AI context of the whole story.")
+    
+    mem_file = st.sidebar.file_uploader("Upload Script (PDF/TXT)", type=["pdf", "txt"], key="mem_uploader")
+    
+    if mem_file:
+        # Check if we already processed this specific file to avoid re-running on every interaction
+        # We can use file name + size as a simple proxy for identity
+        file_id = f"{mem_file.name}_{mem_file.size}"
+        
+        if st.session_state.get("memory_file_id") != file_id:
+            with st.sidebar.status("🧠 Building Narrative Memory...", expanded=True) as status:
+                try:
+                    st.write("📖 Reading file...")
+                    if mem_file.name.lower().endswith(".pdf"):
+                        text = narrative_memory.extract_text_from_pdf(mem_file)
+                    else:
+                        text = mem_file.read().decode("utf-8", errors="ignore")
+                    
+                    st.write(f"✂️ Chunking ({len(text)} chars)...")
+                    chunks = narrative_memory.chunk_script(text)
+                    
+                    st.write(f"🔢 Embedding {len(chunks)} chunks...")
+                    idx, emb = narrative_memory.build_memory_index(chunks)
+                    
+                    # Store in session state
+                    st.session_state["memory_index"] = idx
+                    st.session_state["memory_chunks"] = chunks
+                    st.session_state["memory_file_id"] = file_id
+                    
+                    status.update(label="✅ Memory Built!", state="complete", expanded=False)
+                except Exception as e:
+                    status.update(label="❌ Memory Failed", state="error")
+                    st.sidebar.error(f"Error: {e}")
+        else:
+            st.sidebar.success(f"✅ Context Loaded ({len(st.session_state.get('memory_chunks', []))} chunks)")
+    
     st.sidebar.markdown("---")
     st.sidebar.markdown(
         '<div class="smallnote">Tip: During demo, start with the <b>Insight Cards</b>, then show <b>Shot List</b>, then <b>Export</b>.</div>',
@@ -542,13 +580,28 @@ The bathroom door behind her clicks shut by itself.
             with st.spinner("Analyzing scene… creating cinematic plan & assessing risks ✨"):
                 t0 = time.time()
                 try:
-                    # 1. Parallelize or sequential? Sequential is safer for now.
+                    # 1. Retrieve Context if Memory exists
+                    context_text = ""
+                    if "memory_index" in st.session_state and "memory_chunks" in st.session_state:
+                         st.info("🧠 Retrieving strict narrative context for this scene...")
+                         retrieved = narrative_memory.retrieve_context(
+                             query_scene=scene_text.strip(),
+                             index=st.session_state["memory_index"],
+                             chunks=st.session_state["memory_chunks"]
+                         )
+                         context_text = narrative_memory.format_context_for_prompt(retrieved)
+                         if controls["show_debug"]:
+                             with st.expander("🕵️ Retrieved Context"):
+                                 st.text(context_text)
+
+                    # 1b. Call Director Analysis (Sequential)
                     director_data = analyze_scene(
                         scene_text=scene_text.strip(),
                         mode=controls["mode"],
                         model=controls["model"],
                         temperature=controls["temperature"],
                         max_tokens=controls["max_tokens"],
+                        context_text=context_text,
                     )
                     
                     # 2. Risk Analyzer

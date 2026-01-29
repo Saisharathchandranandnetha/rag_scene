@@ -70,7 +70,7 @@ def extract_json_loose(text: str) -> Optional[Dict[str, Any]]:
         except Exception:
             return None
 
-def build_prompt(scene_text: str, mode: str) -> str:
+def build_prompt(scene_text: str, mode: str, context_text: str = "") -> str:
     schema = {
         "mode": "director|writer",
         "emotion": "string",
@@ -106,11 +106,17 @@ def build_prompt(scene_text: str, mode: str) -> str:
     req_writer = "Include writer_notes with rich content." if mode_value == "writer" else "Include writer_notes but keep it brief."
     req_shots = "Provide 5 to 8 shots in shot_list." if mode_value == "director" else "Provide 3 to 5 shots in shot_list."
 
+    context_section = ""
+    if context_text:
+        context_section = f"\n{context_text}\n"
+
     return f"""
 You are SceneSense AI. Analyze the screenplay scene and return ONLY valid JSON.
 No markdown, no code fences, no extra commentary.
 
 Mode: {mode_value}
+
+{context_section}
 
 Required behavior:
 - emotion: concise (e.g., tense, intimate, hopeful, eerie)
@@ -196,7 +202,7 @@ def call_qubrid(scene_text: str, mode: str, temperature: float, max_tokens: int)
 
     return data
 
-def analyze_scene(scene_text: str, mode: str, model: str, temperature: float = 0.4, max_tokens: int = 1200) -> Dict[str, Any]:
+def analyze_scene(scene_text: str, mode: str, model: str, temperature: float = 0.4, max_tokens: int = 1200, context_text: str = "") -> Dict[str, Any]:
     load_dotenv()
     api_key = os.getenv("GROQ_API_KEY", "").strip()
 
@@ -210,9 +216,18 @@ def analyze_scene(scene_text: str, mode: str, model: str, temperature: float = 0
 
     # Dispatch based on model selection
     if model == "llama-3.3-70b-versatile":
-        return call_qubrid(scene_text, mode, temperature, max_tokens)
-    
-    prompt = build_prompt(scene_text, mode)
+        # Note: Qubrid helper hasn't been updated to take context yet, 
+        # but for now we focus on the main prompt builder which is used by standard Groq flow.
+        # Ideally we update call_qubrid too if using 70B.
+        # For this hackathon step, we'll append context to scene_text for Qubrid if needed 
+        # or just update build_prompt usage below.
+        pass # To be fully consistent, we should pass context to call_qubrid too.
+
+    prompt = build_prompt(scene_text, mode, context_text)
+
+    if model == "llama-3.3-70b-versatile":
+         # Quick fix for Qubrid to use the new prompt structure
+         return call_qubrid_with_prompt(prompt, temperature, max_tokens)
 
     resp = client.chat.completions.create(
         model=model,
@@ -228,4 +243,39 @@ def analyze_scene(scene_text: str, mode: str, model: str, temperature: float = 0
     data = extract_json_loose(text)
     if not isinstance(data, dict):
         raise RuntimeError("Model returned non-JSON or invalid JSON. Try again or reduce temperature.")
+    return data
+
+def call_qubrid_with_prompt(prompt: str, temperature: float, max_tokens: int) -> Dict[str, Any]:
+    # Reusing logic from call_qubrid but taking a pre-built prompt
+    load_dotenv()
+    api_key = os.getenv("QUBRID_API_KEY", "").strip()
+    if not api_key: raise RuntimeError("QUBRID_API_KEY not found.")
+    
+    url = "https://platform.qubrid.com/api/v1/qubridai/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    
+    payload = {
+        "model": "meta-llama/Llama-3.3-70B-Instruct",
+        "messages": [{"role": "system", "content": "You return strict JSON only."}, {"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False, "top_p": 0.9
+    }
+    
+    response = requests.post(url, headers=headers, data=json.dumps(payload))
+    response.raise_for_status()
+    # ... parsing logic same as before ...
+    # Minimal duplication for safety
+    try:
+        resp_json = response.json()
+        if "choices" in resp_json and len(resp_json["choices"]) > 0:
+                text = resp_json["choices"][0]["message"]["content"]
+        else:
+                text = json.dumps(resp_json)
+    except:
+        text = response.text
+        
+    data = extract_json_loose(text)
+    if not isinstance(data, dict): raise RuntimeError("Qubrid returned invalid JSON")
+    if "shot_list" not in data and "shots" in data: data["shot_list"] = data["shots"]
     return data
